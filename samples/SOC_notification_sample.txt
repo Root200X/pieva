@@ -1,0 +1,21 @@
+VULNERABILITY ASSESSMENT - SOC NOTIFICATION
+==============================================
+Engagement ID      : WATI-2026-114
+Client / project   : ACME Corp
+Prepared           : 2026-12-04 13:43 IST
+Scanner host       : kali@kali
+Source IP(s)       : 127.0.0.1
+HTTP User-Agent    : PieVa-VAPT/WATI-2026-114
+Approved window    : 00:00-23:59
+Scan profile       : SOC-friendly: nmap -T3 max-rate 300/s, 3 parallel checks, 1s between checks
+
+Targets in scope:
+  - 127.0.0.1
+
+Activity: TCP/UDP port discovery (nmap), service identification, TLS/SSH configuration review,
+unauthenticated service checks (SMB, LDAP, RDP, DNS, SNMP, FTP, SMTP, databases, web headers).
+No exploitation, no denial-of-service tests, no data modification.
+Expected detections: port scan / network sweep, anonymous-login attempts, failed-auth events
+(e.g. empty-password checks), web scanner User-Agent.
+
+A per-command activity log (scan_activity_log.csv) with timestamps is kept for alert correlation.
