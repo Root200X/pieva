@@ -1,0 +1,4 @@
+rich>=12
+openpyxl>=3.0
+Pillow>=9.2
+fonttools>=4.30

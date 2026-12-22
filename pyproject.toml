@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pieva"
+version = "1.8.0"
+description = "PieVa - Kali-native network vulnerability assessment scanner with Kali-terminal evidence screenshots and Excel reporting"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "PieVa"}]
+keywords = ["pentest", "vapt", "vulnerability-assessment", "kali", "nmap", "security"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Security",
+  "Environment :: Console",
+]
+dependencies = ["rich>=12", "openpyxl>=3.0", "Pillow>=9.2", "fonttools>=4.30"]
+
+[project.scripts]
+pieva = "pieva.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pieva*"]
+
+[tool.setuptools.package-data]
+pieva = ["data/*.txt", "data/*.ps1"]
