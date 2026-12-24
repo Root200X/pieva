@@ -282,7 +282,7 @@ class DirsearchCheck(Check):
         hits = None
         if ctx.tool("dirsearch"):
             out = ctx.run(f"dirsearch -u {url} -q --no-color -i 200,301,302,401,403 --exclude-sizes=0B{polite}{ua} "
-                          f"--max-time=1200{wl}", timeout=1260, env_extra={"OPENSSL_CONF": _lenient_openssl_conf()}).output
+                          f"--max-time={ctx.settings.dirsearch_time}{wl}", timeout=ctx.settings.dirsearch_time + 60, env_extra={"OPENSSL_CONF": _lenient_openssl_conf()}).output
             failed = re.search(r"(SSL certificate verification failed|Connection refused|Couldn't resolve|Failed to establish|"
                                r"Max retries exceeded|Error with the target)", out, re.I) and \
                 not re.search(r"^\[?[\d:]*\]?\s*\d{3}\s+-", out, re.M)
