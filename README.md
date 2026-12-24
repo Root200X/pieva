@@ -1,5 +1,7 @@
 # PieVa
 
+*by **Root200X** · [github.com/Root200X/pieva](https://github.com/Root200X/pieva)*
+
 **One network Vulnerability Assessment tool for Kali and Windows PowerShell.** It produces terminal-style evidence screenshots (Kali or PowerShell look) and a styled Excel report.
 
 ## Two engines, one tool
@@ -28,9 +30,10 @@ Skip the question with `--mode kali|powershell` (Kali edition) or `-Mode kali|po
 ### PowerShell engine (client jump box with only PowerShell)
 
 ```powershell
-.\pieva.ps1 -TargetFile .\scope.txt -Engagement WATI-2026-114 -Project "ACME Corp"
+.\pieva.ps1 -TargetFile .\scope.txt -Engagement ENG-2026-001 -Project "ACME Corp"
 .\pieva.ps1 -Target 10.10.10.0/24 -Window 22:00-06:00
 .\pieva.ps1 -Target 10.0.0.5 -Ports 1-1024 -Fast -Style kali
+.\pieva.ps1 -TargetFile .\scope.txt -Ports checks      # only the ports the checks test (fastest)
 pieva.cmd -Target 10.0.0.5          # if script execution is blocked by policy
 ```
 
@@ -60,59 +63,54 @@ For every test case that comes back **not vulnerable**, PieVa also saves a **PoC
 
 ## Requirements
 
-**System:** Kali Linux (also Debian, Ubuntu or Parrot), Python 3.9+. Run with `sudo` for SYN scans and UDP discovery.
+You don't need to install anything by hand: **`install.sh` (Kali) installs PieVa and every requirement in one go**, and `sudo pieva --setup` does the same for an existing install. Already-installed tools are skipped, so re-running is safe.
 
-**Python packages** (`requirements.txt`, installed automatically): `rich`, `openpyxl`, `Pillow`, `fonttools`
+| Group | What gets installed |
+|---|---|
+| Python (automatic) | `rich`, `openpyxl`, `Pillow`, `fonttools` |
+| Port scanners | `nmap`, **`rustscan`**, **`naabu`**, **`masscan`** (fast sweep; nmap still confirms every port) |
+| Protocol checks | `sslscan`, `openssl`, `ssh-audit`, `smbclient`, `python3-impacket`, `ldap-utils`, `dnsutils`, `onesixtyone`, `snmp`, `curl`, `netcat-traditional`, `nfs-common`, `rpcbind`, `rsync`, `redis-tools`, `postgresql-client` |
+| Web | `dirsearch`, `nikto`, `nuclei` (+ templates), nmap `vulners.nse` |
+| PowerShell engine on Kali | `powershell` (pwsh 7) |
+| Screenshot fonts | `fonts-firacode`, `fonts-dejavu-core`, `fonts-noto-cjk` |
 
-**Kali tools:** `nmap`, `sslscan`, `openssl`, `ssh-audit`, `smbclient`, `ldap-utils`, `python3-impacket`, `dnsutils`, `onesixtyone`, `snmp`, `curl`, `netcat-traditional`, `nfs-common`, `rpcbind`, `rsync`, `redis-tools`, `postgresql-client`
+Anything not in the distro's apt repos (for example RustScan, naabu or nuclei on Ubuntu) is downloaded from the tool's official GitHub release. If a tool still can't be installed, only the checks that need it are affected: they show as ERROR with an install hint, and the scan keeps running.
 
-**Fonts** (for authentic screenshots): `fonts-firacode`, `fonts-dejavu-core`, `fonts-noto-cjk`
-
-**Content discovery:** `dirsearch` (runs by default)
-
-**Optional (heavy checks):** `nikto`, `nuclei`, nmap `vulners.nse`
-
-```bash
-sudo apt install -y nmap sslscan openssl ssh-audit smbclient ldap-utils python3-impacket dnsutils onesixtyone snmp curl netcat-traditional nfs-common rpcbind rsync redis-tools postgresql-client fonts-firacode fonts-dejavu-core fonts-noto-cjk dirsearch nikto nuclei
-```
-
-A missing tool only disables the checks that need it (shown as ERROR with the apt package name). The scan keeps running.
+The interactive `pieva` also checks at start and offers to install anything missing.
 
 ## Installation
 
-### Kali Linux (both engines)
+### Kali Linux (both engines): one command installs everything
 
 ```bash
-# 1. copy pieva.zip to Kali, then:
-unzip pieva.zip
+git clone https://github.com/Root200X/pieva.git
 cd pieva
-chmod +x install.sh
-./install.sh                 # installs Kali tools, fonts, PowerShell 7 (for the PowerShell engine) and PieVa itself
+sudo bash install.sh         # PieVa + every tool + fonts + PowerShell 7
 
-# 2. check everything is in place
-sudo pieva --check-deps      # lists anything missing + the apt command to fix it
-
-# 3. set your timezone so screenshot clocks are right (once)
-sudo timedatectl set-timezone Asia/Kolkata
-
-# 4. run
-sudo pieva -T scope.txt      # asks: 1) Kali  2) PowerShell
+pieva --check-deps           # everything should show "found"
+sudo timedatectl set-timezone Asia/Kolkata    # once: screenshot clocks use local time
+sudo pieva -T scope.txt      # asks: engine (Kali / PowerShell), then port coverage (full / check ports)
 ```
 
-Manual install, if you prefer: `sudo apt install -y nmap sslscan openssl ssh-audit smbclient ldap-utils python3-impacket dnsutils onesixtyone snmp curl netcat-traditional nfs-common rpcbind rsync redis-tools postgresql-client dirsearch fonts-firacode fonts-dejavu-core fonts-noto-cjk powershell`, then `pipx install .` (or `sudo pip3 install --break-system-packages .`).
-
-Update to a new version: unzip the new zip and run `./install.sh` again.
+Already installed with pipx or pip? `sudo pieva --setup` installs all external tools.
+To update, run `git pull && sudo bash install.sh`.
 
 ### Windows (PowerShell engine; nothing to install)
 
-1. Copy **`pieva.ps1`** and **`pieva.cmd`** from the zip to the jump box (any folder, e.g. `C:\Users\you\pieva`).
-2. Open **PowerShell** in that folder and run:
+1. Copy **`pieva.ps1`**, **`pieva.cmd`** and **`install.ps1`** to the jump box (any folder).
+2. Optional: install it for your user (no admin). This unblocks the files, checks the built-in requirements and adds `pieva` to your PATH:
 
 ```powershell
-.\pieva.ps1 -TargetFile .\scope.txt -Engagement WATI-2026-114 -Project "ACME Corp"
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-3. If Windows blocks the script ("running scripts is disabled on this system"), use either:
+3. Run it:
+
+```powershell
+.\pieva.ps1 -TargetFile .\scope.txt -Engagement ENG-2026-001 -Project "ACME Corp"
+```
+
+4. If Windows blocks the script ("running scripts is disabled on this system"), use either:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\pieva.ps1 -TargetFile .\scope.txt
@@ -128,6 +126,31 @@ Optional extras on Windows:
 ### PowerShell 7 on Kali (to run `pieva.ps1` directly)
 
 `install.sh` already installs it. Manually: `sudo apt install -y powershell`, then `pwsh ./pieva.ps1 -Target 10.0.0.5`, or `sudo pieva --mode powershell -t 10.0.0.5`.
+
+## Port coverage and speed (large scopes, 40+ IPs)
+
+At start PieVa asks how many ports to scan:
+
+```
+Port coverage
+  1) Full scan    - all 65535 TCP ports (complete, slower on big scopes)
+  2) Check ports  - only the 80 ports PieVa's checks test (fastest: SMB, RDP, SSH, TLS, web, DBs ...)
+  3) Top 1000     - nmap top 1000 + check ports
+```
+
+Non-interactive: `--profile full|checks|standard|quick` (Kali) or `-Ports all|checks|top1000|<list>` (PowerShell).
+
+**How the Kali engine stays fast:**
+
+1. **Ping sweep first.** Dead hosts are skipped (`live_hosts.txt` / `not_live_hosts.txt`). If no host answers, PieVa asks whether to scan them all anyway.
+2. **Fast port sweep.** `--scanner auto` (the default) picks the fastest installed scanner: RustScan, then naabu, then masscan (root), then nmap. You can force one with `--scanner rustscan|naabu|masscan|nmap`.
+3. **nmap confirms every port.** Each port the fast scanner reports is re-checked with `nmap -sV` on that host, several hosts in parallel. A port nmap does not see as open is dropped and listed in `discovery/phase1_unconfirmed_ports.txt`, so fast scanners add speed without adding false positives. A host that answers on more than 1000 ports (a firewall or SYN proxy) is reduced to the real service ports.
+4. **Fair rate budget.** In SOC mode the rate is about 300 packets/s per active host (max 5000/s in total). Each host sees a low rate, but 40 hosts are not crawled through at 300 packets/s overall, which would take about 2.5 hours for a full sweep. `--fast` removes the cap. `--max-rate N` sets a fixed total rate.
+5. **No silent empty results.** If the fast scanner finds nothing, nmap double-checks the top ports. If there are still 0 open ports, PieVa explains the likely causes instead of showing a menu where every check says `Targets 0`.
+
+Rough full-sweep times for 40 live hosts: nmap in SOC mode at 300 packets/s total (v1.8) took about 2.5 h. v1.9 in SOC mode, with 5000 packets/s spread across the hosts, takes about 9 minutes. RustScan with `--fast` takes a few minutes. With `--profile checks` it takes under a minute.
+
+> **Why did every check show `Targets 0`?** Checks only run against open services. `Targets 0` everywhere means discovery found no open ports. Usually the hosts didn't answer ping and were skipped (re-run with `--no-ping`), a firewall dropped the probes, or the scan was stopped early. PieVa 1.9 says this directly and offers to rescan.
 
 ## Host discovery (ping): active / not active
 
@@ -173,7 +196,7 @@ Targets can be IPs, hostnames, CIDR ranges (`10.0.0.0/24`), IP ranges (`10.0.0.1
 PieVa runs **SOC-friendly by default**. Add `--fast` for full speed in labs or when the client allows it.
 
 ```bash
-sudo pieva -T scope.txt -m all --engagement WATI-2026-114 --project "ACME Corp" --window 22:00-06:00
+sudo pieva -T scope.txt -m all --engagement ENG-2026-001 --project "ACME Corp" --window 22:00-06:00
 sudo pieva -T scope.txt -m all --fast          # no rate cap, more workers, no delays
 ```
 
@@ -182,7 +205,7 @@ sudo pieva -T scope.txt -m all --fast          # no rate cap, more workers, no d
 | **SOC notice** | `SOC_notification.txt` (written on every default run): engagement ID, your source IP(s), User-Agent, targets, approved window, scan profile and expected detections. Send it to the client SOC before you start. |
 | **Identifiable traffic** | Every HTTP probe (curl, nuclei, nikto, dirsearch) carries `User-Agent: PieVa-VAPT/<engagement>`, so the SOC can match or whitelist it in Sentinel / SIEM. |
 | **Activity log** | `scan_activity_log.csv`: start/finish time, source IP, target, port, check and the exact command for every probe, including nmap discovery. Use it to correlate alerts. (Always written, even without `--soc-friendly`.) |
-| **Low impact** | nmap `-T3`, `--max-rate 300`, only 3 checks in parallel, 1 s pause before each check, gentler nuclei/dirsearch rates. Heavy checks stay off unless you ask for them. |
+| **Low impact** | nmap `-T3`, about 300 packets/s per host (max 5000/s in total), only 3 checks in parallel, 1 s pause before each check, gentler nuclei/dirsearch rates. Heavy checks stay off unless you ask for them. |
 | **Scan window** | `--window 22:00-06:00` (overnight windows work). PieVa waits for the window to open and pauses checks outside it. |
 
 Tune it with `--max-rate`, `--probe-delay`, `-w` and `--user-agent`. At the default 300 packets/s, the full 65,535-port sweep takes about 4 minutes per host. The Excel Summary sheet records the engagement ID, scan mode, source IP(s), User-Agent and window.
@@ -251,8 +274,11 @@ The screenshot prompt uses your real `user@host` (for example `kali@kali`, or `r
 
 | Option | Purpose |
 |---|---|
-| `--profile full\|standard\|quick` | all 65535 TCP ports (default) / top-1000 / top-100 (+ all check ports) |
-| `--min-rate 3000` | speed of the full-port sweep (default 1500 packets/s) |
+| `--profile full\|checks\|standard\|quick` | all 65535 TCP ports (default) / only the check ports (fastest) / top-1000 / top-100 (+ all check ports) |
+| `--scanner auto\|rustscan\|naabu\|masscan\|nmap` | port sweep tool (default auto = fastest installed; nmap always confirms) |
+| `--min-rate 3000`, `--max-rate 8000` | sweep speed (packets/s, total) |
+| `--dirsearch-time 300` | max seconds of dirsearch per web URL |
+| `--setup` | install every external tool, then exit |
 | `-p 22,80,8000-8100` | explicit TCP ports |
 | `--nmap-xml scan.xml` | reuse an existing nmap scan, no rescan |
 | `--engine connect` | pure-Python discovery when nmap is unavailable |
@@ -292,4 +318,4 @@ class MyCheck(Check):
 python3 tests/test_parsers.py   # offline parser tests with realistic tool output
 ```
 
-License: MIT
+License: MIT · Author: **Root200X**
