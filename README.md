@@ -145,10 +145,22 @@ Non-interactive: `--profile full|checks|standard|quick` (Kali) or `-Ports all|ch
 1. **Ping sweep first.** Dead hosts are skipped (`live_hosts.txt` / `not_live_hosts.txt`). If no host answers, PieVa asks whether to scan them all anyway.
 2. **Fast port sweep.** `--scanner auto` (the default) picks the fastest installed scanner: RustScan, then naabu, then masscan (root), then nmap. You can force one with `--scanner rustscan|naabu|masscan|nmap`.
 3. **nmap confirms every port.** Each port the fast scanner reports is re-checked with `nmap -sV` on that host, several hosts in parallel. A port nmap does not see as open is dropped and listed in `discovery/phase1_unconfirmed_ports.txt`, so fast scanners add speed without adding false positives. A host that answers on more than 1000 ports (a firewall or SYN proxy) is reduced to the real service ports.
-4. **Fair rate budget.** In SOC mode the rate is about 300 packets/s per active host (max 5000/s in total). Each host sees a low rate, but 40 hosts are not crawled through at 300 packets/s overall, which would take about 2.5 hours for a full sweep. `--fast` removes the cap. `--max-rate N` sets a fixed total rate.
+4. **Fair rate budget.** In SOC mode the rate is about 300 packets/s per active host (max 10,000/s in total). Each host sees a low rate, but 40 hosts are not crawled through at 300 packets/s overall, which would take about 2.5 hours for a full sweep. `--fast` removes the cap. `--max-rate N` sets a fixed total rate.
 5. **No silent empty results.** If the fast scanner finds nothing, nmap double-checks the top ports. If there are still 0 open ports, PieVa explains the likely causes instead of showing a menu where every check says `Targets 0`.
 
-Rough full-sweep times for 40 live hosts: nmap in SOC mode at 300 packets/s total (v1.8) took about 2.5 h. v1.9 in SOC mode, with 5000 packets/s spread across the hosts, takes about 9 minutes. RustScan with `--fast` takes a few minutes. With `--profile checks` it takes under a minute.
+**Checks scale with the scope too.** In SOC mode about one check runs per 8 live hosts in parallel (between 3 and 16 workers). Each host still sees roughly one check at a time, but 100 hosts are no longer worked through 3 at a time. nmap `-sV` confirmation also runs on several hosts in parallel.
+
+Approximate discovery times for **100 live hosts**:
+
+| Coverage | SOC mode (default) | `--fast` |
+|---|---|---|
+| Check ports (`--profile checks`, 80 ports) | under 1 minute | seconds |
+| Top 1000 (`--profile standard`) | about 1–2 minutes | under 1 minute |
+| Full 65,535 ports | about 11 minutes (10,000 packets/s total) | a few minutes (RustScan, 15,000 sockets) |
+
+v1.8 needed about 6 hours for a full sweep of 100 hosts, because it held all of them to 300 packets/s in total.
+
+**Recommended for 100+ IPs:** run a full scan with choice 1, or `--profile checks` when time is short. Run with `sudo`. For very large ranges on a LAN, `--scanner masscan` is the fastest option (stateless; nmap still confirms every port).
 
 > **Why did every check show `Targets 0`?** Checks only run against open services. `Targets 0` everywhere means discovery found no open ports. Usually the hosts didn't answer ping and were skipped (re-run with `--no-ping`), a firewall dropped the probes, or the scan was stopped early. PieVa 1.9 says this directly and offers to rescan.
 
@@ -205,7 +217,7 @@ sudo pieva -T scope.txt -m all --fast          # no rate cap, more workers, no d
 | **SOC notice** | `SOC_notification.txt` (written on every default run): engagement ID, your source IP(s), User-Agent, targets, approved window, scan profile and expected detections. Send it to the client SOC before you start. |
 | **Identifiable traffic** | Every HTTP probe (curl, nuclei, nikto, dirsearch) carries `User-Agent: PieVa-VAPT/<engagement>`, so the SOC can match or whitelist it in Sentinel / SIEM. |
 | **Activity log** | `scan_activity_log.csv`: start/finish time, source IP, target, port, check and the exact command for every probe, including nmap discovery. Use it to correlate alerts. (Always written, even without `--soc-friendly`.) |
-| **Low impact** | nmap `-T3`, about 300 packets/s per host (max 5000/s in total), only 3 checks in parallel, 1 s pause before each check, gentler nuclei/dirsearch rates. Heavy checks stay off unless you ask for them. |
+| **Low impact** | nmap `-T3`, about 300 packets/s per host (max 10,000/s in total), only 3 checks in parallel, 1 s pause before each check, gentler nuclei/dirsearch rates. Heavy checks stay off unless you ask for them. |
 | **Scan window** | `--window 22:00-06:00` (overnight windows work). PieVa waits for the window to open and pauses checks outside it. |
 
 Tune it with `--max-rate`, `--probe-delay`, `-w` and `--user-agent`. At the default 300 packets/s, the full 65,535-port sweep takes about 4 minutes per host. The Excel Summary sheet records the engagement ID, scan mode, source IP(s), User-Agent and window.
