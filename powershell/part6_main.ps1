@@ -58,7 +58,8 @@ if ($Mode -eq 'kali') {
     if ($Mode -eq 'kali') {
         foreach ($t in $Target) { $map += @('-t', $t) }
         if ($TargetFile) { $map += @('-T', (& $toLinuxPath ([IO.Path]::GetFullPath($TargetFile)))) }
-        if ($Ports -and $Ports -ne 'all') { $map += @('-p', $Ports) }
+        if ($Ports -in @('checks', 'full', 'top1000')) { $map += @('--profile', @{checks = 'checks'; full = 'full'; top1000 = 'standard' }[$Ports]) }
+        elseif ($Ports -and $Ports -ne 'all') { $map += @('-p', $Ports) }
         if ($Checks -and $Checks -ne 'all') { $map += @('-m', $Checks) } else { $map += @('-m', 'all') }
         if ($Fast) { $map += '--fast' }
         foreach ($kv in @(@('--engagement', $Engagement), @('--project', $Project), @('--window', $Window), @('--prompt', $Prompt), @('--style', $Style))) { if ($kv[1]) { $map += @($kv[0], $kv[1]) } }
@@ -79,6 +80,8 @@ if ($Mode -eq 'kali') {
 if (-not $Style) { $Style = 'powershell' }
 
 # ================================================================================================ main
+$Script:PingSkipped = @()
+$Script:Interactive = [Environment]::UserInteractive -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
 $raw = @()
 if ($Target) { $raw += $Target }
 if ($TargetFile) { $raw += (Get-Content $TargetFile | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }) }
@@ -94,7 +97,7 @@ Write-Host @'
   |  __/| |  __/  \ V / (_| |
   |_|   |_|\___|   \_/ \__,_|
 '@ -ForegroundColor Cyan
-Write-Host "  PieVa for PowerShell v$PieVaVersion  -  agentless network VA (no install, no admin)" -ForegroundColor Green
+Write-Host "  PieVa for PowerShell v$PieVaVersion  by $PieVaAuthor  -  agentless network VA (no install, no admin)" -ForegroundColor Green
 Write-Host "  For authorised security testing only.`n" -ForegroundColor Yellow
 
 # ---- environment
@@ -188,8 +191,25 @@ if (-not $NoPing) {
     if ($PingOnly) { Write-Host "[+] Host lists in $($Script:Out)" -ForegroundColor Green; return }
     $ips = $live
     $targets = @($targets | Where-Object { $live -contains $_.ip })
-    if (-not $ips.Count) { Write-Host '[!] No active hosts. Use -NoPing to scan anyway (hosts may block ping).' -ForegroundColor Yellow; return }
+    $Script:PingSkipped = @($dead)
+    if (-not $ips.Count) {
+        Write-Host "[!] No host answered ping (ICMP + TCP $($Script:PingTcpPorts -join ',')). Firewalls often block these probes." -ForegroundColor Yellow
+        $go = $false
+        if ($Script:Interactive) { $go = (Read-Host '    Port-scan all targets anyway (like nmap -Pn)? [Y/n]') -notmatch '^(n|no)$' }
+        if (-not $go) { Write-Host '    Re-run with -NoPing to scan them anyway.'; return }
+        $ips = $dead; $targets = @(ConvertFrom-PvTargets $raw); $Script:PingSkipped = @()
+    }
 }
+# ---- port coverage
+if (-not $PSBoundParameters.ContainsKey('Ports') -and $Script:Interactive) {
+    Write-Host "`nPort coverage" -ForegroundColor White
+    Write-Host '  1) Full scan    - all 65535 TCP ports (complete, slower on big scopes)'
+    Write-Host "  2) Check ports  - only the $($Script:CheckPorts.Count) ports PieVa's checks test (fastest)"
+    Write-Host '  3) Top ports    - 1-1024 + check ports'
+    $ans = Read-Host 'coverage [1]'
+    $Ports = @{ '2' = 'checks'; '3' = 'top1000' }[$ans]; if (-not $Ports) { $Ports = 'all' }
+}
+$Script:Meta.coverage = $Ports
 
 # ---- discovery
 $portList = ConvertFrom-PvPorts $Ports
@@ -198,6 +218,22 @@ if ($Script:WindowSpec) { Wait-PvWindow }
 Write-Host "[*] Phase 1: TCP sweep of $($portList.Count) ports on $($ips.Count) host(s)" -ForegroundColor Cyan
 [void](Write-PvLog (Get-PvNow) (Get-PvNow) 'discovery' 0 'tcp' 'discovery' "TCP connect sweep: $($portList.Count) ports x $($ips.Count) hosts (batch $batch, timeout ${connMs}ms)")
 $open = Invoke-PvPortScan $ips $portList $batch $connMs $pauseMs
+# firewall / SYN-proxy guard: a host 'open' on >1000 ports answers everything - keep only the check ports (no false positives)
+$byHost = @{}; foreach ($o in $open) { $byHost[$o[0]] = 1 + [int]$byHost[$o[0]] }
+foreach ($h in @($byHost.Keys)) {
+    if ($byHost[$h] -gt 1000) {
+        Write-Host "[!] $h answered on $($byHost[$h]) ports (firewall/SYN proxy) - keeping only check ports" -ForegroundColor Yellow
+        $open = @($open | Where-Object { $_[0] -ne $h -or $Script:CheckPorts -contains $_[1] })
+    }
+}
+if (-not @($open).Count) {
+    Write-Host "`n[!] Discovery found 0 open ports - there is nothing for the checks to test." -ForegroundColor Yellow
+    if ($Script:PingSkipped.Count -gt 0) { Write-Host "     - $($Script:PingSkipped.Count) host(s) did not answer ping and were NOT scanned (not_live_hosts.txt) -> re-run with -NoPing" }
+    Write-Host '     - a firewall between this host and the targets drops the probes (try another segment / jump box)'
+    Write-Host '     - wrong targets / VPN not connected (try: Test-NetConnection <ip> -Port 443)'
+    Write-Host "[+] Host lists and logs in $($Script:Out)" -ForegroundColor Green
+    return
+}
 Write-Host "[*] Phase 2: identifying $($open.Count) open port(s) (TLS / HTTP / banner)" -ForegroundColor Cyan
 $Script:Services = New-Object Collections.ArrayList
 foreach ($o in $open) {

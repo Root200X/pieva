@@ -8,10 +8,13 @@
 .EXAMPLE
     .\pieva.ps1 -Target 10.10.10.0/24
 .EXAMPLE
-    .\pieva.ps1 -TargetFile .\scope.txt -Engagement WATI-2026-114 -Project "ACME Corp" -Window 22:00-06:00
+    .\pieva.ps1 -TargetFile .\scope.txt -Engagement ENG-2026-001 -Project "ACME Corp" -Window 22:00-06:00
 .EXAMPLE
     .\pieva.ps1 -Target 10.0.0.5,10.0.0.6 -Ports 1-1024 -Fast
+.EXAMPLE
+    .\pieva.ps1 -TargetFile .\scope.txt -Ports checks      # only the ports PieVa's checks test (fastest)
 .NOTES
+    Author : Root200X  (https://github.com/Root200X/pieva)
     For authorised security testing only.
     If script execution is blocked:  powershell -ExecutionPolicy Bypass -File .\pieva.ps1 -Target ...
 #>
@@ -46,7 +49,10 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'Continue'
-$PieVaVersion = '1.8.0'
+$PieVaVersion = '1.9.0'
+$PieVaAuthor  = 'Root200X'
+# ports PieVa's checks test (-Ports checks = fastest coverage); generated from the Kali edition's check registry
+$Script:CheckPorts = @(21, 22, 23, 25, 80, 88, 110, 111, 135, 139, 143, 389, 443, 445, 465, 512, 513, 514, 587, 636, 853, 873, 989, 990, 992, 993, 994, 995, 1433, 1521, 1526, 2049, 2222, 2323, 2375, 2376, 2379, 2525, 3000, 3268, 3269, 3306, 3389, 4443, 5000, 5061, 5432, 5800, 5900, 5901, 5902, 5984, 5985, 5986, 6000, 6001, 6379, 6443, 6984, 7001, 7443, 8000, 8008, 8080, 8081, 8088, 8443, 8834, 8888, 9000, 9090, 9200, 9443, 10250, 10255, 10443, 11211, 27017, 27018, 47001)
 $Script:OnWindows = ($env:OS -eq 'Windows_NT')
 $Script:RxOpt = [Text.RegularExpressions.RegexOptions]'IgnoreCase, Multiline'
 $Script:Latin1 = [Text.Encoding]::GetEncoding(28591)
@@ -249,7 +255,9 @@ function ConvertFrom-PvTargets([string[]]$Items) {
 }
 
 function ConvertFrom-PvPorts([string]$Spec) {
-    if ($Spec -in @('all', '-', '1-65535')) { return 1..65535 }
+    if ($Spec -in @('all', '-', '1-65535', 'full')) { return 1..65535 }
+    if ($Spec -eq 'checks') { return $Script:CheckPorts }
+    if ($Spec -eq 'top1000') { return @($Script:CheckPorts + (1..1024)) | Sort-Object -Unique }
     $set = New-Object 'System.Collections.Generic.SortedSet[int]'
     foreach ($p in ($Spec -split ',')) {
         $p = $p.Trim(); if (-not $p) { continue }
