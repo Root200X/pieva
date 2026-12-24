@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -113,15 +114,100 @@ def _run_nmap_inner(args: List[str], progress: Optional[Callable[[str], None]]) 
     for line in proc.stdout:  # type: ignore[union-attr]
         line = line.rstrip()
         if progress and line and ("Stats:" in line or "% done" in line or "Nmap scan report" in line
-                                  or "QUITTING" in line or "requires root" in line or "Discovered open port" in line):
+                                  or "QUITTING" in line or "requires root" in line or "Discovered open port" in line
+                                  or line.startswith(("WARNING", "Failed to", "nmap:", "Unable to", "You requested"))):
             progress(line)
     return proc.wait()
 
 
+SCANNERS = ("auto", "nmap", "rustscan", "naabu", "masscan")
+TARPIT_PORTS = 1000      # a host "open" on more ports than this is a firewall/SYN-proxy answering everything
+
+
+def pick_scanner(requested: str, is_root: bool) -> str:
+    """auto -> fastest installed scanner (rustscan > naabu > masscan[root]) else nmap."""
+    if requested != "auto":
+        if requested == "masscan" and not is_root:
+            return "nmap"
+        return requested if which(requested) or requested == "nmap" else "nmap"
+    for cand in ("rustscan", "naabu"):
+        if which(cand):
+            return cand
+    if is_root and which("masscan"):
+        return "masscan"
+    return "nmap"
+
+
+def _log_cmd(args: List[str], started: str, rc: int) -> None:
+    if CMD_HOOK.get("fn"):
+        from datetime import datetime as _dt
+        CMD_HOOK["fn"](" ".join(args), started, _dt.now().astimezone().isoformat(timespec="seconds"), rc)
+
+
+def _run_capture(args: List[str], outfile: str, progress: Optional[Callable[[str], None]], timeout: int = 6 * 3600) -> str:
+    """Run a fast scanner, save its raw output as evidence, return stdout."""
+    from datetime import datetime as _dt
+    started = _dt.now().astimezone().isoformat(timespec="seconds")
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+        out, rc = proc.stdout + ("\n" + proc.stderr if proc.stderr else ""), proc.returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out, rc = f"[!] {e}", -1
+    with open(outfile, "w") as fh:
+        fh.write("$ " + " ".join(args) + "\n" + out)
+    _log_cmd(args, started, rc)
+    if rc != 0 and progress:
+        progress(f"[!] {args[0]} exited with code {rc} - see {outfile}")
+    return out
+
+
+def fast_sweep(scanner: str, ips: List[str], tcp_ports: List[int], outdir: str, rate: int, soc: bool,
+               progress: Optional[Callable[[str], None]]) -> Optional[List[Tuple[str, int]]]:
+    """Phase 1 with a fast scanner. Returns [(ip, port)] or None if the scanner failed (caller falls back to nmap)."""
+    tfile = os.path.join(outdir, "targets_ips.txt")
+    full = len(tcp_ports) >= 65535
+    pspec = "1-65535" if full else compress_ports(tcp_ports)
+    found: List[Tuple[str, int]] = []
+    if scanner == "rustscan":
+        batch = str(min(max(rate, 200), 4500))          # concurrent sockets = effective rate control
+        args = ["rustscan", "-a", tfile, "-b", batch, "-t", "1000" if soc else "800", "--ulimit", "8000",
+                "--tries", "2", "-g", "--scan-order", "random" if soc else "serial"]
+        args += ["-r", pspec] if full else ["-p", ",".join(str(p) for p in sorted(set(tcp_ports)))]
+        out = _run_capture(args, os.path.join(outdir, "rustscan.txt"), progress)
+        for m in re.finditer(r"^(\S+)\s+->\s+\[([\d,\s]*)\]", out, re.M):
+            found += [(m.group(1), int(p)) for p in m.group(2).replace(" ", "").split(",") if p.isdigit()]
+        if not found and re.search(r"(error|panic|Usage:|unexpected argument)", out, re.I):
+            return None
+    elif scanner == "naabu":
+        syn = hasattr(os, "geteuid") and os.geteuid() == 0 and not any(i.startswith("127.") for i in ips)
+        args = ["naabu", "-list", tfile, "-p", "-" if full else pspec, "-rate", str(rate), "-retries", "2",
+                "-silent", "-no-color", "-duc", "-scan-type", "s" if syn else "c", "-c", "50" if soc else "200"]
+        out = _run_capture(args, os.path.join(outdir, "naabu.txt"), progress)
+        found = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^(\d+\.\d+\.\d+\.\d+):(\d+)\s*$", out, re.M)]
+        if not found and re.search(r"(FTL|fatal|could not)", out, re.I):
+            return None
+    elif scanner == "masscan":
+        lst = os.path.join(outdir, "masscan.lst")
+        if any(i.startswith("127.") for i in ips):
+            return None                      # masscan cannot scan the local loopback stack
+        args = ["masscan", "-iL", tfile, "-p", pspec, "--rate", str(rate), "--retries", "1", "--wait", "5", "-oL", lst]
+        out = _run_capture(args, os.path.join(outdir, "masscan.txt"), progress)
+        try:
+            with open(lst) as fh:
+                found = [(m.group(2), int(m.group(1))) for m in re.finditer(r"^open\s+tcp\s+(\d+)\s+(\S+)", fh.read(), re.M)]
+        except FileNotFoundError:
+            return None
+    else:
+        return None
+    return sorted(set(found))
+
+
 def nmap_discover(targets: List[Target], tcp_ports: List[int], udp_ports: List[int], outdir: str,
                   is_root: bool, timing: str = "4", progress: Optional[Callable[[str], None]] = None,
-                  version_detect: bool = True, min_rate: int = 1500, max_rate: int = 0) -> Tuple[List[Service], bool]:
-    """Returns (services, udp_scanned)."""
+                  version_detect: bool = True, min_rate: int = 1500, max_rate: int = 0,
+                  scanner: str = "nmap", soc: bool = True, workers: int = 4) -> Tuple[List[Service], bool]:
+    """Phase 1: port sweep (nmap or a fast scanner). Phase 2: nmap -sV per host, only on the open ports.
+    With a fast scanner, a port is kept only if nmap confirms it open (no false positives)."""
     os.makedirs(outdir, exist_ok=True)
     ips = sorted({t.ip for t in targets})
     tfile = os.path.join(outdir, "targets_ips.txt")
@@ -132,40 +218,91 @@ def nmap_discover(targets: List[Target], tcp_ports: List[int], udp_ports: List[i
     rate = ["--max-rate", str(max_rate)] if max_rate else []
     if max_rate and min_rate > max_rate:
         min_rate = max_rate
-    # Phase 1: fast sweep of every requested port (all 65535 by default)
-    sweep_xml = os.path.join(outdir, "nmap_tcp_allports.xml")
-    if progress:
-        progress(f"Phase 1: sweeping {len(tcp_ports)} TCP ports on {len(ips)} host(s)")
-    _run_nmap(["nmap", "-v", "-Pn", "-n", scan, "--open", f"-T{timing}", "--min-rate", str(min_rate), "--max-retries", "2",
-               "--stats-every", "30s", *rate, "-p", compress_ports(tcp_ports), "-oX", sweep_xml,
-               "-oN", os.path.join(outdir, "nmap_tcp_allports.txt"), "-iL", tfile], progress)
-    open_svcs = parse_nmap_xml(sweep_xml, "tcp")
-    # Phase 2: service/version detection only on the open ports
-    tcp_xml = os.path.join(outdir, "nmap_tcp.xml")
-    if open_svcs and version_detect:
-        live = sorted({s.host for s in open_svcs})
-        lfile = os.path.join(outdir, "hosts_with_open_ports.txt")
-        with open(lfile, "w") as fh:
-            fh.write("\n".join(live) + "\n")
-        ports = sorted({s.port for s in open_svcs})
+    hostgroup = ["--min-hostgroup", str(min(64, max(1, len(ips))))]
+
+    # ---------------- Phase 1
+    pairs: Optional[List[Tuple[str, int]]] = None
+    if scanner != "nmap":
         if progress:
-            progress(f"Phase 2: service detection on {len(ports)} open port(s) across {len(live)} host(s)")
-        _run_nmap(["nmap", "-Pn", "-n", scan, "-sV", "--version-light", "--open", f"-T{timing}", "--max-retries", "2",
-                   "--stats-every", "30s", *rate, "-p", compress_ports(ports), "-oX", tcp_xml,
-                   "-oN", os.path.join(outdir, "nmap_tcp.txt"), "-iL", lfile], progress)
-        detected = parse_nmap_xml(tcp_xml, "tcp")
-        found = {(s.host, s.port) for s in detected}
-        services += detected + [s for s in open_svcs if (s.host, s.port) not in found]
-    else:
-        services += open_svcs
+            progress(f"Phase 1: {scanner} sweep of {len(tcp_ports)} TCP ports on {len(ips)} host(s) (rate {max_rate or min_rate}/s)")
+        pairs = fast_sweep(scanner, ips, tcp_ports, outdir, max_rate or min_rate, soc, progress)
+        if pairs is None and progress:
+            progress(f"[!] {scanner} failed - falling back to nmap for the sweep")
+    sweep_ports = tcp_ports
+    if pairs == [] and scanner != "nmap":
+        # a fast scanner that finds nothing is double-checked by nmap, so a silent scanner failure is not a clean result
+        sweep_ports = sorted(set(top_ports(1000)) & set(tcp_ports)) or tcp_ports
+        if progress:
+            progress(f"[!] {scanner} found no open ports - double-checking with nmap on the top {len(sweep_ports)} ports")
+        pairs = None
+    if pairs is None:
+        scanner = "nmap"
+        sweep_xml = os.path.join(outdir, "nmap_tcp_allports.xml")
+        if progress:
+            progress(f"Phase 1: nmap sweep of {len(sweep_ports)} TCP ports on {len(ips)} host(s)")
+        _run_nmap(["nmap", "-v", "-Pn", "-n", scan, "--open", f"-T{timing}", "--min-rate", str(min_rate), "--max-retries", "2",
+                   *hostgroup, "--stats-every", "30s", *rate, "-p", compress_ports(sweep_ports), "-oX", sweep_xml,
+                   "-oN", os.path.join(outdir, "nmap_tcp_allports.txt"), "-iL", tfile], progress)
+        pairs = [(s.host, s.port) for s in parse_nmap_xml(sweep_xml, "tcp")]
+
+    # tarpit / SYN-proxy guard: hosts "open" on everything are firewalls, not real services
+    per_host: Dict[str, List[int]] = {}
+    for ip, port in pairs:
+        per_host.setdefault(ip, []).append(port)
+    for ip, plist in list(per_host.items()):
+        if len(plist) > TARPIT_PORTS:
+            if progress:
+                progress(f"[!] {ip} answered on {len(plist)} ports (firewall/SYN proxy) - verifying only common ports")
+            per_host[ip] = [p for p in plist if p in set(top_ports(1000)) or p in (80, 443, 8080, 8443)]
+    with open(os.path.join(outdir, "phase1_open_ports.txt"), "w") as fh:
+        for ip in sorted(per_host, key=lambda x: tuple(int(o) if o.isdigit() else 0 for o in x.split("."))):
+            fh.write(f"{ip}: {','.join(map(str, sorted(per_host[ip])))}\n")
+
+    # ---------------- Phase 2: per-host nmap -sV, several hosts in parallel
+    if per_host:
+        if progress:
+            progress(f"Phase 2: nmap service detection on {sum(len(v) for v in per_host.values())} open port(s) "
+                     f"across {len(per_host)} host(s), {min(workers, len(per_host))} in parallel")
+        p2dir = os.path.join(outdir, "phase2")
+        os.makedirs(p2dir, exist_ok=True)
+
+        def detect(item):
+            ip, plist = item
+            xml = os.path.join(p2dir, f"{ip}.xml")
+            args = ["nmap", "-Pn", "-n", scan, "--open", f"-T{timing}", "--max-retries", "2", *rate,
+                    "-p", compress_ports(plist), "-oX", xml, "-oN", os.path.join(p2dir, f"{ip}.txt"), ip]
+            if version_detect:
+                args[4:4] = ["-sV", "--version-light"]
+            _run_nmap(args, None)
+            return parse_nmap_xml(xml, "tcp")
+
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(per_host)))) as ex:
+            for svcs in ex.map(detect, per_host.items()):
+                services += svcs
+        confirmed = {(s.host, s.port) for s in services}
+        dropped = [(ip, p) for ip, pl in per_host.items() for p in pl if (ip, p) not in confirmed]
+        if dropped:
+            with open(os.path.join(outdir, "phase1_unconfirmed_ports.txt"), "w") as fh:
+                fh.write("# reported open by the fast sweep but NOT confirmed open by nmap - excluded (no false positives)\n")
+                fh.write("\n".join(f"{ip}:{p}" for ip, p in dropped) + "\n")
+            if progress:
+                progress(f"[i] {len(dropped)} port(s) reported by {scanner} were not confirmed by nmap and were excluded "
+                         f"(phase1_unconfirmed_ports.txt)")
+        # merge into one nmap_tcp.xml-equivalent text for reference
+        with open(os.path.join(outdir, "nmap_tcp.txt"), "w") as out:
+            for f in sorted(os.listdir(p2dir)):
+                if f.endswith(".txt"):
+                    with open(os.path.join(p2dir, f)) as fh:
+                        out.write(fh.read() + "\n")
+
     udp_scanned = False
     if udp_ports and is_root:
         udp_xml = os.path.join(outdir, "nmap_udp.xml")
         uargs = ["nmap", "-Pn", "-n", "-sU", "-sV", "--version-intensity", "0", "--open", f"-T{timing}",
-                 "--max-retries", "1", "--stats-every", "20s", *rate, "-p", compress_ports(udp_ports), "-oX", udp_xml,
-                 "-oN", os.path.join(outdir, "nmap_udp.txt"), "-iL", tfile]
+                 "--max-retries", "1", *hostgroup, "--stats-every", "20s", *rate, "-p", compress_ports(udp_ports),
+                 "-oX", udp_xml, "-oN", os.path.join(outdir, "nmap_udp.txt"), "-iL", tfile]
         _run_nmap(uargs, progress)
-        services += parse_nmap_xml(udp_xml, "udp")
+        services += [s for s in parse_nmap_xml(udp_xml, "udp")]
         udp_scanned = True
     return _attach_hostnames(services, targets), udp_scanned
 

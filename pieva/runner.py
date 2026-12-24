@@ -43,6 +43,7 @@ def strip_ansi(text: str) -> str:
 @dataclass
 class Settings:
     timeout: int = 60
+    dirsearch_time: int = 300   # max seconds per URL for dirsearch (--dirsearch-time)
     domain: str = ""
     wordlist: str = ""
     snmp_communities: str = ""

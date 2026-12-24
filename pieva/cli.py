@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import shutil
+import subprocess
 import socket
 import sys
 from datetime import datetime
@@ -12,18 +14,19 @@ from typing import Dict, List, Optional, Tuple
 from rich import box
 from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.markup import escape
 
 from . import __version__
 from .checks import REGISTRY
-from .discovery import connect_discover, enrich_services, nmap_discover, parse_nmap_xml, parse_port_spec, top_ports
+from .discovery import (SCANNERS, connect_discover, enrich_services, nmap_discover, parse_nmap_xml, parse_port_spec,
+                        pick_scanner, top_ports)
 from .engine import APT_HINT, PartialResults, eligible_counts, execute, missing_tools, plan
 from .evidence import render_png, write_txt
 from .models import Result, Service, Status
 from .report import load_json, test_case_rows, write_csv, write_json, write_test_cases_csv, write_xlsx
-from .runner import Settings, which
+from .runner import Settings, _which_cache, which
 from .targets import load_target_file, parse_targets
 
 console = Console(highlight=False)
@@ -34,12 +37,12 @@ BANNER = r"""[bold blue]
   | |_) | |/ _ \ \ \ / / _` |
   |  __/| |  __/  \ V / (_| |
   |_|   |_|\___|   \_/ \__,_|[/bold blue]
-[green]  Kali-native Network VA scanner[/green]  [dim]v{ver}[/dim]
+[green]  Kali-native Network VA scanner[/green]  [dim]v{ver}  by Root200X[/dim]
 [dim]  Evidence screenshots • Excel report • {n} checks[/dim]
 [yellow]  For authorised security testing only.[/yellow]
 """
 
-PROFILES = {"quick": 100, "standard": 1000, "full": 65535}
+PROFILES = {"full": 65535, "checks": 0, "standard": 1000, "quick": 100}
 STATUS_STYLE = {"VULNERABLE": "bold red", "MANUAL_VERIFICATION": "bold yellow", "SAFE": "green",
                 "N/A": "dim", "ERROR": "magenta"}
 
@@ -58,12 +61,19 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("-t", "--target", action="append", default=[], help="IP, host, CIDR, range or host:port (repeatable)")
     g.add_argument("-T", "--targets", help="file with one target per line")
     g = p.add_argument_group("discovery")
-    g.add_argument("--profile", choices=PROFILES, default="full", help="port coverage: full=all 65535 TCP ports (default), standard=top1000, quick=top100")
+    g.add_argument("--profile", choices=list(PROFILES), default=None,
+                   help="port coverage: full = all 65535 TCP ports (default) | checks = only the ports PieVa's checks "
+                        "test (~80, fastest) | standard = top1000 + check ports | quick = top100 + check ports. "
+                        "Interactive runs ask at start")
     g.add_argument("--min-rate", type=int, default=1500, help="nmap --min-rate for the full-port sweep (default 1500)")
     g.add_argument("-p", "--ports", help="explicit TCP port list (e.g. 22,80,443,8000-8100 or '-' for all)")
     g.add_argument("--udp-ports", help="explicit UDP port list (default: ports used by UDP checks)")
     g.add_argument("--no-udp", action="store_true", help="skip UDP discovery and UDP checks")
-    g.add_argument("--engine", choices=["nmap", "connect"], default="nmap", help="discovery engine (default nmap)")
+    g.add_argument("--scanner", choices=list(SCANNERS), default="auto",
+                   help="port sweep (phase 1): auto = fastest installed (rustscan > naabu > masscan > nmap). "
+                        "Every open port is then confirmed + fingerprinted by nmap -sV, so fast scanners add no false positives")
+    g.add_argument("--engine", choices=["nmap", "connect"], default="nmap",
+                   help="discovery engine: nmap (default) or connect (pure-Python, check ports only, no nmap)")
     g.add_argument("--nmap-xml", help="reuse an existing nmap XML instead of scanning")
     g.add_argument("--no-ping", action="store_true",
                    help="skip host discovery and treat every target as active (scan all, like nmap -Pn)")
@@ -78,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--cors-ports", help="restrict CORS check to these ports")
     g.add_argument("--dirsearch-ports", help="restrict dirsearch to these ports")
     g.add_argument("--wordlist", default="", help="wordlist for dirsearch")
+    g.add_argument("--dirsearch-time", type=int, default=300, help="max seconds of dirsearch per web URL (default 300)")
     g.add_argument("--snmp-communities", default="", help="community strings file for SNMP")
     g.add_argument("-w", "--workers", type=int, default=0, help="parallel workers (default: auto)")
     g.add_argument("--timeout", type=int, default=60, help="per-command timeout in seconds (default 60)")
@@ -90,7 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--engagement", default="", help="engagement / ticket ID shown in the User-Agent and SOC notice")
     g.add_argument("--user-agent", default="", help="custom HTTP User-Agent (default with --soc-friendly: PieVa-VAPT/<engagement>)")
     g.add_argument("--window", default="", help="approved scan window, e.g. 22:00-06:00 (pauses outside it)")
-    g.add_argument("--max-rate", type=int, default=0, help="nmap --max-rate packets/s (default: none; 300 with --soc-friendly)")
+    g.add_argument("--max-rate", type=int, default=0,
+                   help="total packets/s for the port sweep (default SOC: 300 per active host, max 5000; --fast: no cap)")
     g.add_argument("--probe-delay", type=float, default=0.0, help="seconds to wait before each check (1.0 with --soc-friendly)")
     g = p.add_argument_group("output")
     g.add_argument("-o", "--output", default="pieva_results", help="results folder (default pieva_results)")
@@ -112,6 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("info")
     g.add_argument("--list-checks", action="store_true", help="list all checks and exit")
     g.add_argument("--check-deps", action="store_true", help="show missing Kali tools and exit")
+    g.add_argument("--setup", action="store_true",
+                   help="install EVERY external tool PieVa uses (nmap, rustscan, naabu, masscan, sslscan, nuclei, "
+                        "dirsearch, PowerShell ...) via apt / official releases, then exit")
     g.add_argument("-V", "--version", action="version", version=f"PieVa {__version__}")
     return p
 
@@ -148,10 +163,38 @@ def check_deps() -> int:
             missing.append(APT_HINT.get(tool, tool))
     console.print(t)
     if missing:
-        console.print(f"\n[yellow]Install missing tools:[/yellow]\n  sudo apt update && sudo apt install -y {' '.join(sorted(set(missing)))}")
+        console.print(f"\n[yellow]Missing:[/yellow] {' '.join(sorted(set(missing)))}\n"
+                      f"Install everything with:  [bold]sudo pieva --setup[/bold]")
     else:
         console.print("[green]All tools present.[/green]")
     return 0
+
+
+def run_setup() -> int:
+    """Install every external tool (bundled pieva/data/install_deps.sh)."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "install_deps.sh")
+    if not shutil.which("apt-get"):
+        console.print("[red]--setup needs apt (Kali / Debian / Ubuntu / Parrot). On Windows use the PowerShell "
+                      "engine: it needs no extra tools (install.ps1).[/red]")
+        return 2
+    cmd = ["bash", script] if os.geteuid() == 0 else ["sudo", "-E", "bash", script]
+    console.print(f"[cyan][*][/cyan] Installing all PieVa requirements ({' '.join(cmd)})")
+    return subprocess.call(cmd)
+
+
+def offer_setup() -> None:
+    """Interactive runs: if core tools are missing, offer to install everything before scanning."""
+    core = ["nmap", "sslscan", "openssl", "curl", "ssh-audit", "smbclient", "dig"]
+    miss = [t for t in core if not which(t)]
+    fast = any(which(t) for t in ("rustscan", "naabu", "masscan"))
+    if not miss and fast:
+        return
+    if not (sys.stdin.isatty() and shutil.which("apt-get")):
+        return
+    console.print(f"[yellow][!][/yellow] Missing requirements: {', '.join(miss + ([] if fast else ['rustscan/naabu/masscan']))}")
+    if Confirm.ask("    Install every PieVa requirement now?", default=True):
+        run_setup()
+        _which_cache.clear()
 
 
 # ------------------------------------------------------------------------------------------ session
@@ -166,6 +209,8 @@ class Session:
         self.services: List[Service] = []
         self.udp_scanned = False
         self.results: Dict[Tuple[str, str, int, str, str], Result] = {}
+        self.ping_skipped = []
+        self.interactive = sys.stdin.isatty() and not getattr(args, "modes", None)
 
     # -------------------------------------------------------------- discovery
     def discover(self) -> None:
@@ -177,7 +222,7 @@ class Session:
         if a.ports:
             tcp = sorted(set(ports_arg(a.ports)) | set(extra))
         else:
-            n = PROFILES[a.profile]
+            n = PROFILES[a.profile or "full"]
             tcp = list(range(1, 65536)) if n >= 65535 else sorted(set(top_ports(n)) | set(check_tcp) | set(extra) |
                                                                   set(self.settings.http_ports))
             if not tcp:
@@ -206,11 +251,23 @@ class Session:
             if a.ping_only:
                 self.targets = []
                 return
+            self.ping_skipped = [t for t in self.targets if t.ip not in set(active)]
             self.targets = [t for t in self.targets if t.ip in set(active)]
             if not self.targets:
-                console.print("[yellow][!] No active hosts. Use --no-ping to scan anyway (hosts may block ping).[/yellow]")
-                return
-        console.print(f"[cyan][*][/cyan] Discovery: engine=[bold]{engine}[/bold] tcp_ports={len(tcp)} "
+                console.print("[yellow][!] No host answered ping (ICMP + TCP 22,80,135,139,443,445,3389,8080). "
+                              "Firewalls often block these probes.[/yellow]")
+                if self.interactive and Confirm.ask("    Port-scan all targets anyway (like nmap -Pn)?", default=True):
+                    self.targets, self.ping_skipped = self.ping_skipped, []
+                else:
+                    console.print("    Re-run with [bold]--no-ping[/bold] to scan them anyway.")
+                    return
+        self.resolve_rates(len({t.ip for t in self.targets}), len(tcp))
+        scanner = pick_scanner(a.scanner, self.settings.is_root) if engine == "nmap" else "connect"
+        if a.scanner not in ("auto", "nmap") and scanner != a.scanner:
+            console.print(f"[yellow][!][/yellow] {a.scanner} not usable here "
+                          f"({'needs root' if a.scanner == 'masscan' and not self.settings.is_root else 'not installed'}) - using {scanner}")
+        self.meta["scanner_tool"] = scanner
+        console.print(f"[cyan][*][/cyan] Discovery: sweep=[bold]{scanner}[/bold] + nmap -sV confirm  tcp_ports={len(tcp)} "
                       f"udp_ports={len(udp) if (self.settings.is_root and engine == 'nmap') else 0} "
                       f"hosts={len({t.ip for t in self.targets})}")
         if udp and not self.settings.is_root and engine == "nmap":
@@ -224,8 +281,10 @@ class Session:
                 console.print(f"    [green]+[/green] {line.replace('Discovered open port ', '')}")
             elif "Stats:" in line or "% done" in line:
                 console.print(f"    [dim]{line.strip()}[/dim]")
-            elif "requires root" in line or "QUITTING" in line:
+            elif "requires root" in line or "QUITTING" in line or line.startswith(("[!]", "WARNING", "Failed", "nmap:", "Unable")):
                 console.print(f"    [red]{line.strip()}[/red]")
+            elif line.startswith("[i]"):
+                console.print(f"    [dim]{line.strip()}[/dim]")
 
         if self.settings.window:
             from .soc import wait_for_window
@@ -233,7 +292,8 @@ class Session:
         if engine == "nmap":
             self.services, self.udp_scanned = nmap_discover(
                 self.targets, tcp, udp, disc_dir, self.settings.is_root, a.timing, prog, min_rate=a.min_rate,
-                max_rate=a.max_rate)
+                max_rate=a.max_rate, scanner=scanner, soc=self.settings.soc, workers=4 if self.settings.soc else 8)
+            self._last_disc = (disc_dir, scanner)
         else:
             self.services, self.udp_scanned = connect_discover(
                 self.targets, sorted(set(check_tcp) | set(extra) | set(tcp if a.ports else [])), progress=prog)
@@ -243,6 +303,51 @@ class Session:
             self.udp_scanned = True  # suppress blind UDP probes when user disabled UDP
         if a.no_udp:
             self.udp_scanned = True
+
+    def check_ports(self) -> List[int]:
+        return sorted({p for c in REGISTRY.values() if c.proto == "tcp" for p in c.ports} | set(self.settings.http_ports))
+
+    def resolve_rates(self, nhosts: int, nports: int = 65535) -> None:
+        """--max-rate is a TOTAL rate. SOC mode budgets ~300 pkt/s per host (what each host sees stays low),
+        so 40 hosts are not crawled at 300 pkt/s in total (40 x 65535 ports would take ~2.5 h)."""
+        a = self.args
+        if self.settings.soc and not a.user_max_rate:
+            a.max_rate = min(5000, 300 * max(1, nhosts))
+            a.min_rate = min(a.min_rate, a.max_rate)
+        elif not self.settings.soc and not a.user_max_rate:
+            a.min_rate = max(a.min_rate, 5000)
+        rate = a.max_rate or a.min_rate
+        est = (nports * nhosts) / max(rate, 1) / 60
+        console.print(f"[cyan][*][/cyan] Sweep rate: {rate} pkt/s total for {nhosts} host(s) "
+                      f"(~{rate // max(1, nhosts)}/s per host; {nports}-port sweep ≈ {max(est, 1):.0f} min worst case)")
+
+    def explain_no_services(self) -> None:
+        """Why the menu would show 0 targets everywhere."""
+        disc = os.path.join(self.outdir, "discovery")
+        console.print("\n[bold yellow][!] Discovery found 0 open ports - every check would show Targets 0.[/bold yellow]")
+        console.print("    Checks only run against open services, so there is nothing to test yet. Likely reasons:")
+        reasons = []
+        skipped = getattr(self, "ping_skipped", [])
+        if skipped:
+            reasons.append(f"{len(skipped)} host(s) did not answer ping and were NOT port-scanned "
+                           "(see not_live_hosts.txt) -> re-run with [bold]--no-ping[/bold]")
+        reasons += ["a firewall between you and the targets drops the probes (try from another network segment / jump box)",
+                    "the scan was stopped early or hit the scan --window",
+                    "wrong targets / VPN not connected (try: nc -vz <ip> 443)"]
+        for r in reasons:
+            console.print(f"     • {r}")
+        console.print(f"    Raw scanner output: [bold]{disc}[/bold]")
+
+    def rescan_skipped(self) -> bool:
+        skipped = getattr(self, "ping_skipped", [])
+        if not skipped or not self.interactive:
+            return False
+        if not Confirm.ask(f"    Port-scan the {len(skipped)} host(s) that did not answer ping?", default=True):
+            return False
+        self.targets, self.ping_skipped = skipped, []
+        self.args.no_ping = True
+        self.discover()
+        return bool(self.services)
 
     def show_services(self) -> None:
         t = Table(title=f"Open services ({len(self.services)})", box=box.SIMPLE)
@@ -262,7 +367,8 @@ class Session:
         checks = [REGISTRY[n] for n in names if n in REGISTRY]
         jobs = plan(self.services, self.targets, checks, self.settings, self.udp_scanned)
         if not jobs:
-            console.print("[yellow]No eligible services for the selected checks.[/yellow]")
+            console.print(f"[yellow]Skipped: no open service matches {', '.join(names)} (Targets 0). "
+                          "Pick checks with a green Targets count.[/yellow]")
             return
         workers = self.args.workers or (3 if self.settings.soc else min(16, max(4, (os.cpu_count() or 2) * 2)))
         console.print(f"[cyan][*][/cyan] Running {len(jobs)} probes across {len(checks)} checks with {workers} workers "
@@ -369,7 +475,11 @@ class Session:
                     elif tok in REGISTRY:
                         sel.append(tok)
             if not sel:
-                console.print("[yellow]Nothing selected.[/yellow]")
+                if choice in ("a", "A"):
+                    console.print("[yellow]No check has a target (all show 0): no open service matches them. "
+                                  "Press s to see the services found.[/yellow]")
+                else:
+                    console.print("[yellow]Not understood - enter numbers (1,3), names (smb,tls), a, A, s, r or q.[/yellow]")
                 continue
             try:
                 self.run_checks(sel)
@@ -418,6 +528,19 @@ def prompt_identity(args, style: str = "kali", meta: Optional[dict] = None) -> d
         host = socket.gethostname().split(".")[0] or "kali"
     clock = "" if getattr(args, "no_clock", False) else getattr(args, "clock_format", "%H:%M")
     return {"user": user, "host": host, "root": root, "clock": clock, "style": style}
+
+
+def ask_profile() -> str:
+    n = len({p for c in REGISTRY.values() if c.proto == "tcp" for p in c.ports})
+    console.print("\n[bold]Port coverage[/bold]")
+    console.print("  [cyan]1[/cyan]) Full scan    - all 65535 TCP ports (complete, slower on big scopes)")
+    console.print(f"  [cyan]2[/cyan]) Check ports  - only the {n} ports PieVa's checks test (fastest: SMB, RDP, SSH, TLS, web, DBs ...)")
+    console.print("  [cyan]3[/cyan]) Top 1000     - nmap top 1000 + check ports")
+    try:
+        ans = Prompt.ask("[blue]coverage[/blue]", choices=["1", "2", "3"], default="1")
+    except (KeyboardInterrupt, EOFError):
+        ans = "1"
+    return {"1": "full", "2": "checks", "3": "standard"}[ans]
 
 
 def ask_mode() -> str:
@@ -485,6 +608,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.check_deps:
         return check_deps()
+    if args.setup:
+        return run_setup()
     if args.rebuild:
         return rebuild(args.rebuild, args)
     if args.mode == "ask":
@@ -493,6 +618,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_powershell_engine(args)
 
     console.print(BANNER.format(ver=__version__, n=len(REGISTRY)))
+    offer_setup()
     raw = list(args.target)
     if args.targets:
         raw += load_target_file(args.targets)
@@ -513,7 +639,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
     outdir = os.path.abspath(args.output if args.no_run_id else os.path.join(args.output, run_id))
     os.makedirs(outdir, exist_ok=True)
-    settings = Settings(timeout=args.timeout, domain=args.domain, wordlist=args.wordlist,
+    settings = Settings(timeout=args.timeout, dirsearch_time=args.dirsearch_time, domain=args.domain, wordlist=args.wordlist,
                         snmp_communities=args.snmp_communities, http_ports=ports_arg(args.http_ports),
                         dirsearch_ports=ports_arg(args.dirsearch_ports), cors_ports=ports_arg(args.cors_ports),
                         outdir=outdir)
@@ -522,12 +648,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     from . import discovery as discmod
     from . import engine as engmod
     args.soc_friendly = not args.fast
+    args.user_max_rate = bool(args.max_rate)
     if args.soc_friendly:
         settings.soc = True
         if args.timing == "4":
             args.timing = "3"
-        args.max_rate = args.max_rate or 300
-        args.min_rate = min(args.min_rate, args.max_rate)
+        args.min_rate = min(args.min_rate, args.max_rate or 300)
         settings.probe_delay = args.probe_delay or 1.0
     else:
         settings.probe_delay = args.probe_delay
@@ -559,7 +685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     meta.update({"engagement": args.engagement, "source_ips": ", ".join(srcs), "user_agent": ua,
                  "window": args.window, "mode": "SOC-friendly (low impact)" if args.soc_friendly else "standard"})
     if args.soc_friendly or args.engagement:
-        desc = (f"SOC-friendly: nmap -T{args.timing} max-rate {args.max_rate}/s, 3 parallel checks, "
+        desc = (f"SOC-friendly: nmap -T{args.timing}, ~{args.max_rate or 300} pkt/s per host, 3 parallel checks, "
                 f"{settings.probe_delay:g}s between checks") if args.soc_friendly else "standard"
         npath = os.path.join(outdir, "SOC_notification.txt")
         socmod.write_notice(npath, args.engagement, args.project, srcs, ua or "curl default", raw, args.window, desc,
@@ -568,6 +694,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         console.print(f"    source IP(s): {', '.join(srcs)} • User-Agent: {ua} • window: {args.window or 'any'}")
     console.print(f"[cyan][*][/cyan] {len(targets)} target(s) • output → [bold]{outdir}[/bold]")
 
+    if not args.ports and not args.profile:
+        args.profile = ask_profile() if (sys.stdin.isatty() and not args.modes) else "full"
+    meta["coverage"] = f"ports {args.ports}" if args.ports else args.profile
     s = Session(args, settings, outdir, prompt, meta)
     s.targets = targets
     try:
@@ -578,8 +707,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.ping_only or not s.targets:
         console.print(f"[green][+][/green] Host lists in [bold]{outdir}[/bold] (live_hosts.txt, not_live_hosts.txt, host_status.csv)")
         return 0
-    if not s.services and s.udp_scanned:
-        console.print("[yellow][!] No open ports found.[/yellow]")
+    if not s.services:
+        s.explain_no_services()
+        if not s.rescan_skipped():
+            s.write_reports()
+            console.print(f"[green][+][/green] Host lists and raw scan output in [bold]{outdir}[/bold]")
+            return 1
     s.show_services()
 
     if args.modes:

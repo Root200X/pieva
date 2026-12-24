@@ -153,7 +153,7 @@ def write_xlsx(results: List[Result], services: List[Service], meta: dict, path:
     ws.merge_cells("A1:F1")
     info = [("Client / Project", meta.get("project", "")), ("Scan started", meta.get("started", "")),
             ("Scan finished", meta.get("finished", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))),
-            ("Tool", f"PieVa {meta.get('version', '')}"), ("Scanner host", meta.get("scanner", "")),
+            ("Tool", f"PieVa {meta.get('version', '')} by Root200X"), ("Scanner host", meta.get("scanner", "")),
             ("Engagement ID", meta.get("engagement", "")), ("Scan mode", meta.get("mode", "standard")),
             ("Source IP(s)", meta.get("source_ips", "")), ("HTTP User-Agent", meta.get("user_agent", "") or "curl default"),
             ("Approved scan window", meta.get("window", "") or "not restricted"),

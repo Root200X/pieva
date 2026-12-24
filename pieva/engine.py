@@ -21,7 +21,7 @@ APT_HINT = {
     "ldapsearch": "ldap-utils", "rpcdump": "python3-impacket", "dig": "dnsutils", "onesixtyone": "onesixtyone",
     "snmpwalk": "snmp", "curl": "curl", "nc": "netcat-traditional", "showmount": "nfs-common", "rpcinfo": "rpcbind",
     "rsync": "rsync", "redis-cli": "redis-tools", "psql": "postgresql-client", "dirsearch": "dirsearch",
-    "nikto": "nikto", "nuclei": "nuclei",
+    "nikto": "nikto", "nuclei": "nuclei", "rustscan": "rustscan", "naabu": "naabu", "masscan": "masscan",
 }
 
 Job = Tuple[Check, object]  # (check, Service | List[Service])
