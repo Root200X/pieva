@@ -1,4 +1,5 @@
 """Offline parser tests: feed realistic tool output to each check and assert findings."""
+import os
 from pieva.checks import REGISTRY
 from pieva.models import Result, Service, Step
 from pieva.runner import Ctx, Settings
@@ -216,5 +217,44 @@ def test_safe():
     assert bad == 0
 
 
+def test_fast_scanners():
+    """Fast-scanner output parsing + nmap confirmation: a port nmap does not confirm open is never reported."""
+    import tempfile
+    from pieva import discovery as d
+    outs = {
+        "rustscan": "Open 10.0.0.5:22\n10.0.0.5 -> [22,443]\n10.0.0.6 -> [80]\n",
+        "naabu": "10.0.0.5:22\n10.0.0.5:443\n10.0.0.6:80\n",
+    }
+    tmp = tempfile.mkdtemp()
+    open(os.path.join(tmp, "targets_ips.txt"), "w").write("10.0.0.5\n10.0.0.6\n")
+    real_cap, real_nmap, real_parse = d._run_capture, d._run_nmap, d.parse_nmap_xml
+    bad = 0
+    try:
+        for sc, out in outs.items():
+            d._run_capture = lambda args, f, p, timeout=0, out=out: out
+            got = d.fast_sweep(sc, ["10.0.0.5", "10.0.0.6"], list(range(1, 65536)), tmp, 300, True, None)
+            ok = got == [("10.0.0.5", 22), ("10.0.0.5", 443), ("10.0.0.6", 80)]
+            bad += not ok
+            print(f"{'PASS' if ok else 'FAIL'} parse-{sc:<9} {got}")
+        # phase 2: nmap confirms 22 and 80 only -> 443 must be dropped (fast-scanner false positive)
+        from pieva.models import Service
+        from pieva.targets import parse_targets
+        d.fast_sweep = (lambda *a, **k: [("10.0.0.5", 22), ("10.0.0.5", 443), ("10.0.0.6", 80)])
+        d._run_nmap = lambda args, p: 0
+        confirmed = {"10.0.0.5": [Service("10.0.0.5", 22, "tcp", name="ssh")], "10.0.0.6": [Service("10.0.0.6", 80, "tcp", name="http")]}
+        d.parse_nmap_xml = lambda path, proto="tcp": confirmed.get(os.path.basename(path)[:-4], [])
+        tg, _ = parse_targets(["10.0.0.5", "10.0.0.6"])
+        svcs, _ = d.nmap_discover(tg, list(range(1, 65536)), [], tmp, True, scanner="rustscan")
+        ok = sorted((s.host, s.port) for s in svcs) == [("10.0.0.5", 22), ("10.0.0.6", 80)]
+        bad += not ok
+        print(f"{'PASS' if ok else 'FAIL'} no-false-positive  kept={sorted((s.host, s.port) for s in svcs)}")
+    finally:
+        d._run_capture, d._run_nmap, d.parse_nmap_xml = real_cap, real_nmap, real_parse
+        import importlib
+        importlib.reload(d)
+    assert bad == 0
+
+
 if __name__ == "__main__":
     test_safe()
+    test_fast_scanners()
