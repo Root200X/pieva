@@ -169,8 +169,8 @@ def fast_sweep(scanner: str, ips: List[str], tcp_ports: List[int], outdir: str, 
     pspec = "1-65535" if full else compress_ports(tcp_ports)
     found: List[Tuple[str, int]] = []
     if scanner == "rustscan":
-        batch = str(min(max(rate, 200), 4500))          # concurrent sockets = effective rate control
-        args = ["rustscan", "-a", tfile, "-b", batch, "-t", "1000" if soc else "800", "--ulimit", "8000",
+        batch = str(min(max(rate, 200), 4500 if soc else 15000))   # concurrent sockets = effective rate control
+        args = ["rustscan", "-a", tfile, "-b", batch, "-t", "1000" if soc else "800", "--ulimit", "8000" if soc else "20000",
                 "--tries", "2", "-g", "--scan-order", "random" if soc else "serial"]
         args += ["-r", pspec] if full else ["-p", ",".join(str(p) for p in sorted(set(tcp_ports)))]
         out = _run_capture(args, os.path.join(outdir, "rustscan.txt"), progress)

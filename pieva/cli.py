@@ -292,7 +292,8 @@ class Session:
         if engine == "nmap":
             self.services, self.udp_scanned = nmap_discover(
                 self.targets, tcp, udp, disc_dir, self.settings.is_root, a.timing, prog, min_rate=a.min_rate,
-                max_rate=a.max_rate, scanner=scanner, soc=self.settings.soc, workers=4 if self.settings.soc else 8)
+                max_rate=a.max_rate, scanner=scanner, soc=self.settings.soc, workers=min(16, max(4, len({t.ip for t in self.targets}) // 10)) if self.settings.soc
+                else min(32, max(8, len({t.ip for t in self.targets}) // 4)))
             self._last_disc = (disc_dir, scanner)
         else:
             self.services, self.udp_scanned = connect_discover(
@@ -312,10 +313,10 @@ class Session:
         so 40 hosts are not crawled at 300 pkt/s in total (40 x 65535 ports would take ~2.5 h)."""
         a = self.args
         if self.settings.soc and not a.user_max_rate:
-            a.max_rate = min(5000, 300 * max(1, nhosts))
+            a.max_rate = min(10000, 300 * max(1, nhosts))
             a.min_rate = min(a.min_rate, a.max_rate)
         elif not self.settings.soc and not a.user_max_rate:
-            a.min_rate = max(a.min_rate, 5000)
+            a.min_rate = max(a.min_rate, 10000)
         rate = a.max_rate or a.min_rate
         est = (nports * nhosts) / max(rate, 1) / 60
         console.print(f"[cyan][*][/cyan] Sweep rate: {rate} pkt/s total for {nhosts} host(s) "
@@ -370,7 +371,10 @@ class Session:
             console.print(f"[yellow]Skipped: no open service matches {', '.join(names)} (Targets 0). "
                           "Pick checks with a green Targets count.[/yellow]")
             return
-        workers = self.args.workers or (3 if self.settings.soc else min(16, max(4, (os.cpu_count() or 2) * 2)))
+        nh = len({s.host for s in self.services}) or 1
+        # SOC: about one probe per 8 hosts in parallel (each host still sees ~1 check at a time), 3..16
+        workers = self.args.workers or (min(16, max(3, nh // 8)) if self.settings.soc
+                                        else min(32, max(8, nh // 3, (os.cpu_count() or 2) * 2)))
         console.print(f"[cyan][*][/cyan] Running {len(jobs)} probes across {len(checks)} checks with {workers} workers "
                       "(Ctrl-C to stop and keep partial results)")
         vulns = 0
